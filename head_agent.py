@@ -214,10 +214,15 @@ class HeadAgent:
                 "interactively to authenticate, or set CLAUDE_BIN=/path/to/claude."
             )
 
+        # The head agent must NOT execute the user's request — it only plans
+        # (decompose) or synthesizes (summarize). Override the default Claude
+        # Code system prompt and disable all tools so the sub-process behaves
+        # as a pure LLM and cannot go off and do the work itself.
         args = [
             self.claude_bin,
             "-p", user_message,
-            "--append-system-prompt", system_prompt,
+            "--system-prompt", system_prompt,
+            "--tools", "",
             "--model", self.model,
             "--permission-mode", "bypassPermissions",
         ]
