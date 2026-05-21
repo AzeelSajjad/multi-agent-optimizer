@@ -1,10 +1,12 @@
 # orchestrator
 
-A small multi-agent orchestrator built around the Claude API and the Claude Code CLI. One command takes a user prompt, decomposes it into a task list, dispatches each task to a stateless sub-agent, and synthesizes a final response.
+A small multi-agent orchestrator built on the Claude Code CLI. One command takes a user prompt, decomposes it into a task list, dispatches each task to a stateless sub-agent, and synthesizes a final response.
 
 ```
 node scripts/run.js "your prompt here"
 ```
+
+Works with a **Claude Pro / Max subscription** or an **Anthropic API key** — whichever your local `claude` CLI is authenticated against. No `ANTHROPIC_API_KEY` env var required.
 
 ---
 
@@ -46,21 +48,20 @@ Four components, one shared state file (`state/session.json`):
 
 ## Prerequisites
 
-- **Python 3.10+**
-- **Node.js 18+**
-- **Claude Code CLI** (`claude`) installed and on `PATH` — this is what the dispatcher spawns to run sub-agents. See https://docs.claude.com/claude-code.
-- An **Anthropic API key** in the environment:
-  ```bash
-  export ANTHROPIC_API_KEY=sk-ant-...
-  ```
+- **Python 3.10+** (no third-party Python packages required)
+- **Node.js 18+** (uses only Node built-ins)
+- **Claude Code CLI** (`claude`) installed and on `PATH`. Install: https://docs.claude.com/claude-code
 
-## Install
+That's it — no `pip install`, no `npm install`.
 
-```bash
-pip install -r requirements.txt
-```
+## Authentication
 
-(No `npm install` needed — `dispatch.js` and `run.js` use only Node built-ins.)
+This project runs entirely through the `claude` CLI, so it inherits whatever auth the CLI is logged into. **Either path works:**
+
+- **Claude Pro / Max subscription** — run `claude` once interactively and complete the browser login flow. The orchestrator then uses your subscription quota for every model call. No env vars needed.
+- **Anthropic API key** — run `claude /login` inside Claude Code and pick the API-key option (recommended), or export `ANTHROPIC_API_KEY` in your shell. Billed via console.anthropic.com.
+
+Pick one — you don't need both. To verify, run `claude -p "say hello"`; if you get a response, the orchestrator will work.
 
 ## Run
 
@@ -116,8 +117,8 @@ Both planners write the same schema to the same file, so you can mix them freely
 
 ```
 orchestrator/
-├── head_agent.py              # plan + summarize (Python, Anthropic SDK)
-├── requirements.txt
+├── head_agent.py              # plan + summarize (Python, drives `claude -p`)
+├── requirements.txt           # no third-party deps — comment-only
 ├── scripts/
 │   ├── run.js                 # main entry point
 │   └── dispatch.js            # sub-agent runner
@@ -185,11 +186,18 @@ The head agent class is also importable:
 ```python
 from head_agent import HeadAgent
 
-agent = HeadAgent(session_path="state/session.json")
+agent = HeadAgent(
+    session_path="state/session.json",
+    model="claude-sonnet-4-6",   # optional
+    claude_bin="claude",          # optional — override path to the CLI
+    timeout_s=300,                # optional — per-call timeout
+)
 state = agent.decompose("your prompt")
 # … run dispatch …
 final = agent.summarize()
 ```
+
+Every Claude call shells out to `claude -p` under the hood, so the importable API has the same auth story as the CLI: subscription or API key, whichever the `claude` binary is logged into.
 
 ---
 
@@ -199,14 +207,14 @@ Environment variables (all optional):
 
 | Var | Default | Used by | Purpose |
 |---|---|---|---|
-| `ANTHROPIC_API_KEY` | — | head_agent.py | Required. API auth. |
 | `PYTHON_BIN` | `python3` | run.js | Python interpreter to invoke. |
 | `SESSION_FILE` | `./state/session.json` | run.js | Override the shared session-state path. |
-| `CLAUDE_BIN` | `claude` | dispatch.js | Path to the Claude Code CLI. |
+| `CLAUDE_BIN` | `claude` | head_agent.py, dispatch.js | Path to the Claude Code CLI. |
+| `HEAD_AGENT_TIMEOUT_S` | `300` | head_agent.py | Per-call timeout for `claude -p` invocations from the head agent. |
 | `DISPATCH_TIMEOUT_MS` | `600000` | dispatch.js | Per-task wall-clock timeout. |
 | `DISPATCH_PERMISSION` | `bypassPermissions` | dispatch.js | Permission mode passed to spawned `claude` processes. |
 
-The model used by the head agent defaults to `claude-sonnet-4-6` and is overridable per command with `--model`.
+No `ANTHROPIC_API_KEY` is needed — authentication is handled entirely by the `claude` CLI (see [Authentication](#authentication)). The model used by the head agent defaults to `claude-sonnet-4-6` and is overridable per command with `--model`.
 
 ### A note on `bypassPermissions`
 
@@ -243,8 +251,8 @@ The Claude Code CLI isn't installed or isn't on `PATH`. Install it, or set `CLAU
 **`unrecognized arguments: --agent sub-agent` or similar.**
 Older Claude Code CLI versions may use a different flag for selecting an agent. Update Claude Code, or edit the `args` array near the top of `runSubAgent` in `scripts/dispatch.js`.
 
-**`ANTHROPIC_API_KEY is not set`.**
-Export the key in your shell before running.
+**`claude` CLI not authenticated, or `claude -p` hangs / fails immediately.**
+Run `claude` once in an interactive terminal and complete the login flow (Pro/Max subscription OR API-key option). Once `claude -p "hi"` returns a response, the orchestrator will work too. No `ANTHROPIC_API_KEY` is required if you authenticated via subscription.
 
 **Some tasks are stuck `pending` after dispatch finishes.**
 Their dependencies failed. Inspect `state/session.json` for the upstream `error` field. The summarize step will still run and will acknowledge the failed tasks.

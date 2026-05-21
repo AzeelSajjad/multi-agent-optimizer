@@ -1,1 +1,5 @@
-anthropic>=0.40.0
+# No third-party Python dependencies.
+#
+# The head agent drives Claude through the `claude` CLI (Claude Code), which
+# inherits whatever auth the CLI is logged into — Pro/Max subscription OR an
+# Anthropic API key. Install Claude Code: https://docs.claude.com/claude-code

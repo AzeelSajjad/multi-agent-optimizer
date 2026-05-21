@@ -5,8 +5,13 @@ Two subcommands:
   decompose  — ingest a user prompt and write the initial session.json task list
   summarize  — read a completed session.json and emit a final response to the user
 
-The head agent never executes the user's underlying request. It plans up front,
+The head agent never executes the user's underlying request. It plans up front
 and synthesizes after sub-agents have run.
+
+Auth model: this module drives Claude via the local `claude` CLI (Claude Code).
+That means it works with whatever the CLI is authenticated against — a Pro/Max
+subscription OR an Anthropic API key. There is no direct dependency on the
+`anthropic` Python SDK and `ANTHROPIC_API_KEY` is not required.
 """
 
 from __future__ import annotations
@@ -14,6 +19,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import subprocess
 import sys
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -21,11 +28,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from anthropic import Anthropic
-
 
 DEFAULT_MODEL = "claude-sonnet-4-6"
 DEFAULT_SESSION_PATH = Path("state/session.json")
+DEFAULT_CLAUDE_BIN = os.environ.get("CLAUDE_BIN", "claude")
+DEFAULT_TIMEOUT_S = float(os.environ.get("HEAD_AGENT_TIMEOUT_S", "300"))
 
 
 DECOMPOSE_SYSTEM_PROMPT = """You are the head agent of a multi-agent orchestrator. Your only job is to decompose a user's prompt into a structured task list. You do NOT execute any of the work — you only plan.
@@ -44,6 +51,7 @@ Guidelines:
 - Keep descriptions actionable and unambiguous — a downstream agent should be able to act on the description alone.
 - If the user prompt is trivial (one logical step), return a single task. Do not over-decompose.
 - Do not invent scope the user did not request.
+- Do not call tools. Do not search the web, read files, or run commands. Your entire output is the JSON array.
 
 Output ONLY the JSON array. No markdown fences, no prose, no commentary."""
 
@@ -57,6 +65,8 @@ You will be given a JSON object containing:
 Produce a direct, helpful response that answers the user's original prompt. Integrate the task results as needed. If some tasks failed or were skipped, note honestly what that means for the answer rather than papering over it.
 
 Length: as long as the prompt requires — no longer. A factual question deserves a short answer; an analysis request deserves a thorough one.
+
+Do not call tools. Do not search the web, read files, or run commands. Your only output is the user-facing response text.
 
 Output ONLY the response text. No preamble like "Here is the response." No JSON wrapping, no task-by-task recap unless the user asked for it. Use markdown only if the user's prompt clearly calls for structured output (e.g. they asked for a list or a report)."""
 
@@ -101,18 +111,24 @@ class State:
 
 
 class HeadAgent:
-    """Decomposes user prompts and synthesizes final responses for the orchestrator."""
+    """Decomposes user prompts and synthesizes final responses for the orchestrator.
+
+    Drives Claude through the `claude` CLI, so it inherits the CLI's auth
+    (Pro/Max subscription or API key).
+    """
 
     def __init__(
         self,
         *,
         model: str = DEFAULT_MODEL,
         session_path: Path | str = DEFAULT_SESSION_PATH,
-        client: Anthropic | None = None,
+        claude_bin: str = DEFAULT_CLAUDE_BIN,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
     ) -> None:
         self.model = model
         self.session_path = Path(session_path)
-        self.client = client or Anthropic()
+        self.claude_bin = claude_bin
+        self.timeout_s = timeout_s
 
     # ---- public API ----------------------------------------------------------
 
@@ -189,20 +205,51 @@ class HeadAgent:
         self.session_path.write_text(json.dumps(state.to_dict(), indent=2))
         return self.session_path
 
+    def _claude_run(self, *, system_prompt: str, user_message: str) -> str:
+        """Invoke `claude -p` with an inline system prompt; return stdout."""
+        if shutil.which(self.claude_bin) is None:
+            raise RuntimeError(
+                f"`{self.claude_bin}` CLI not found on PATH. Install Claude Code "
+                "(https://docs.claude.com/claude-code) and run `claude` once "
+                "interactively to authenticate, or set CLAUDE_BIN=/path/to/claude."
+            )
+
+        args = [
+            self.claude_bin,
+            "-p", user_message,
+            "--append-system-prompt", system_prompt,
+            "--model", self.model,
+            "--permission-mode", "bypassPermissions",
+        ]
+        try:
+            res = subprocess.run(
+                args,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=self.timeout_s,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"claude CLI timed out after {self.timeout_s}s"
+            ) from exc
+
+        if res.returncode != 0:
+            stderr_snippet = (res.stderr or "").strip()[:500]
+            raise RuntimeError(
+                f"claude CLI exited with status {res.returncode}: {stderr_snippet}"
+            )
+
+        out = (res.stdout or "").strip()
+        if not out:
+            raise RuntimeError("claude CLI returned empty output")
+        return out
+
     def _llm_decompose(self, user_prompt: str) -> list[Task]:
-        resp = self.client.messages.create(
-            model=self.model,
-            max_tokens=4096,
-            system=[
-                {
-                    "type": "text",
-                    "text": DECOMPOSE_SYSTEM_PROMPT,
-                    "cache_control": {"type": "ephemeral"},
-                }
-            ],
-            messages=[{"role": "user", "content": user_prompt}],
+        text = self._claude_run(
+            system_prompt=DECOMPOSE_SYSTEM_PROMPT,
+            user_message=user_prompt,
         )
-        text = "".join(b.text for b in resp.content if b.type == "text").strip()
         text = _strip_fences(text)
 
         try:
@@ -252,19 +299,10 @@ class HeadAgent:
                 for t in state.tasks
             ],
         }
-        resp = self.client.messages.create(
-            model=self.model,
-            max_tokens=4096,
-            system=[
-                {
-                    "type": "text",
-                    "text": SUMMARIZE_SYSTEM_PROMPT,
-                    "cache_control": {"type": "ephemeral"},
-                }
-            ],
-            messages=[{"role": "user", "content": json.dumps(payload, indent=2)}],
+        return self._claude_run(
+            system_prompt=SUMMARIZE_SYSTEM_PROMPT,
+            user_message=json.dumps(payload, indent=2),
         )
-        return "".join(b.text for b in resp.content if b.type == "text").strip()
 
     @staticmethod
     def _make_run_id() -> str:
@@ -308,6 +346,11 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
         default=str(DEFAULT_SESSION_PATH),
         help=f"Path to session.json (default: {DEFAULT_SESSION_PATH})",
     )
+    p.add_argument(
+        "--claude-bin",
+        default=DEFAULT_CLAUDE_BIN,
+        help=f"Path to the claude CLI (default: {DEFAULT_CLAUDE_BIN})",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -333,13 +376,11 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        print(
-            "warning: ANTHROPIC_API_KEY is not set; the Anthropic client will fail.",
-            file=sys.stderr,
-        )
-
-    agent = HeadAgent(model=args.model, session_path=args.session)
+    agent = HeadAgent(
+        model=args.model,
+        session_path=args.session,
+        claude_bin=args.claude_bin,
+    )
 
     if args.cmd == "decompose":
         prompt = args.prompt if args.prompt is not None else sys.stdin.read()
